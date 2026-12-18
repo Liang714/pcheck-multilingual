@@ -148,11 +148,45 @@ def fill(template, **kw):
                   lambda m: str(kw[m.group(1)]), template)
 
 
+def read_text(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save_json(obj, path, **kw):
+    """Write JSON atomically: a run killed mid-write (Kaggle's 12 h limit) never
+    leaves a half-written cache behind, because the old file is replaced only
+    once the new one is complete."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False, **kw)
+    os.replace(tmp, path)
+
+
 def read_jsonl(pattern):
+    """All rows of every file matching pattern.
+
+    A process killed while appending can leave a cut-off last line. That line
+    is skipped (and reported) so the run resumes and regenerates it, instead
+    of every later stage failing on a JSON error.
+    """
     rows = []
     for f in sorted(glob.glob(pattern)):
         with open(f, encoding="utf-8") as fh:
-            rows += [json.loads(line) for line in fh if line.strip()]
+            lines = [line for line in fh if line.strip()]
+        for i, line in enumerate(lines):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                if i != len(lines) - 1:
+                    raise
+                print(f"[warn] {f}: skipped a cut-off last line; it will be regenerated", flush=True)
     return rows
 
 
@@ -406,7 +440,8 @@ def label_distribution(token_texts, top_logprobs, key_re, labels):
         if not armed and key_re.search(text):
             armed = True
         if armed:
-            if not tok.strip():
+            # Skip whitespace and an opening quote: some answers write "score": "7".
+            if not tok.strip().strip('"'):
                 text += tok
                 continue
             mass = defaultdict(float)
@@ -510,11 +545,11 @@ def mde_paired(n_pairs, discordant_rate, alpha=0.05, power=0.8):
     With n pairs and a share q of pairs whose outcome differs between the two
     conditions, the difference in accuracy has standard error about sqrt(q/n).
     """
+    if (alpha, power) != (0.05, 0.8):
+        raise ValueError("only alpha=0.05, power=0.8 are tabulated")
     if not n_pairs or not discordant_rate:
         return None
     z_a, z_b = 1.959964, 0.841621  # two-sided 5%, 80% power
-    if (alpha, power) != (0.05, 0.8):
-        raise ValueError("only alpha=0.05, power=0.8 are tabulated")
     return (z_a + z_b) * math.sqrt(discordant_rate / n_pairs)
 
 
@@ -552,7 +587,7 @@ def chrf(hyp, ref, order=6, beta=2.0):
 
 def stage_prepare(args):
     src = os.path.join(REPO, "data", "PRISM", "PRISM_GP_gen_test_user_input.json")
-    data = json.load(open(src, encoding="utf-8"))
+    data = load_json(src)
     rng = random.Random(SEED)
     picked = rng.sample(data, min(N_USERS, len(data)))
     users, pairs, iid = [], [], 0
@@ -565,8 +600,8 @@ def stage_prepare(args):
             pairs.append({"instance_id": iid, "user_id": u["user_id"], "query": t["query"],
                           "chosen": t["chosen"], "reject": t["reject"]})
     os.makedirs(OUT, exist_ok=True)
-    json.dump(users, open(p("users.json"), "w", encoding="utf-8"), ensure_ascii=False)
-    json.dump(pairs, open(p("pairs.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    save_json(users, p("users.json"))
+    save_json(pairs, p("pairs.json"))
     n_int = sum(len(u["interactions"]) for u in users)
     print(f"[prepare] {len(users)} users, {len(pairs)} test pairs, {n_int} past conversations")
 
@@ -576,7 +611,7 @@ def load_caches():
     for lang in NLLB_CODES:
         caches[lang] = {}
         for f in sorted(glob.glob(p(f"trans_{lang}.shard*.json"))):
-            caches[lang].update(json.load(open(f, encoding="utf-8")))
+            caches[lang].update(load_json(f))
     return caches
 
 
@@ -591,7 +626,7 @@ def load_nllb():
 def nllb_translate(tok, model, texts, src_code, tgt_code, path, label):
     """Translate texts not yet in the JSON cache at path; save progress as it goes."""
     import torch
-    cache = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    cache = load_json(path) if os.path.exists(path) else {}
     todo = sorted({t for t in texts if t not in cache}, key=len)
     print(f"[{label}] {len(todo)} segments to go", flush=True)
     tok.src_lang = src_code
@@ -605,14 +640,14 @@ def nllb_translate(tok, model, texts, src_code, tgt_code, path, label):
         for src, o in zip(batch, tok.batch_decode(gen, skip_special_tokens=True), strict=True):
             cache[src] = o
         if (b // 48) % 20 == 0 or b + 48 >= len(todo):
-            json.dump(cache, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+            save_json(cache, path)
             print(f"  {label}: {min(b + 48, len(todo))}/{len(todo)}", flush=True)
-    json.dump(cache, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+    save_json(cache, path)
     return cache
 
 
 def stage_translate(args):
-    users = json.load(open(p("users.json"), encoding="utf-8"))
+    users = load_json(p("users.json"))
     texts = [it[k] for u in users for it in u["interactions"] for k in ("query", "chosen", "reject")]
     segs = segments_to_translate(texts)
     mine = [s for i, s in enumerate(segs) if i % args.num_shards == args.shard]
@@ -638,7 +673,7 @@ def load_back():
     for lang in NLLB_CODES:
         back[lang] = {}
         for f in sorted(glob.glob(p(f"back_{lang}.shard*.json"))):
-            back[lang].update(json.load(open(f, encoding="utf-8")))
+            back[lang].update(load_json(f))
     return back
 
 
@@ -704,7 +739,7 @@ def msgs(system, user):
 
 
 def stage_gp(args):
-    users = json.load(open(p("users.json"), encoding="utf-8"))
+    users = load_json(p("users.json"))
     users = [u for i, u in enumerate(users) if i % args.num_shards == args.shard]
     caches = load_caches()
     llm = make_llm(JUDGE_MODEL)
@@ -734,7 +769,7 @@ def stage_gp(args):
 
 
 def checklist_prompt():
-    tmpl = open(os.path.join(REPO, "prompt", "Checklist_gen_train_prompt.txt"), encoding="utf-8").read()
+    tmpl = read_text(os.path.join(REPO, "prompt", "Checklist_gen_train_prompt.txt"))
     anchor = "\n\n[User's General Preference] (GP): {GP}"
     assert anchor in tmpl, "checklist prompt changed upstream"
     return tmpl.replace(anchor, "\n" + CHECKLIST_SCHEMA_HINT + anchor, 1)
@@ -745,7 +780,7 @@ def gp_table():
 
 
 def stage_checklist(args):
-    pairs = json.load(open(p("pairs.json"), encoding="utf-8"))
+    pairs = load_json(p("pairs.json"))
     gps = gp_table()
     tmpl = checklist_prompt()
     items = [{**pr, "version": v, "GP": gps[(pr["user_id"], v)]}
@@ -761,9 +796,9 @@ def stage_checklist(args):
 
 def stage_judge(args):
     pc_eval = repo_eval()
-    pairs = {pr["instance_id"]: pr for pr in json.load(open(p("pairs.json"), encoding="utf-8"))}
+    pairs = {pr["instance_id"]: pr for pr in load_json(p("pairs.json"))}
     gps = gp_table()
-    ck_tmpl = open(os.path.join(REPO, "prompt", "Reward_infer_prompt.txt"), encoding="utf-8").read()
+    ck_tmpl = read_text(os.path.join(REPO, "prompt", "Reward_infer_prompt.txt"))
     plain, ck = [], []
     for (uid, v), gp in sorted(gps.items()):
         for pr in pairs.values():
@@ -942,7 +977,8 @@ def run_manifest():
                                 text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         commit = None
-    code = open(__file__, "rb").read()
+    with open(__file__, "rb") as fh:
+        code = fh.read()
     return {
         "pcheck_ml_sha256": hashlib.sha256(code).hexdigest(),
         "pcheck_repo_commit": commit,
@@ -1010,8 +1046,8 @@ def qe_sensitivity(scored, user_of, qe_by_user):
 
 def stage_eval(args):
     pc_eval = repo_eval()
-    pairs = json.load(open(p("pairs.json"), encoding="utf-8"))
-    users = json.load(open(p("users.json"), encoding="utf-8"))
+    pairs = load_json(p("pairs.json"))
+    users = load_json(p("users.json"))
     user_of = {pr["instance_id"]: pr["user_id"] for pr in pairs}
     scored = score_all(pc_eval)
     S = {name: summarize(o, f, len(pairs), user_of) for name, (o, f, _e) in scored.items()}
@@ -1087,10 +1123,11 @@ def stage_eval(args):
                 f"{pts(S_qe[k][v]['diff_ci'][1])}]" if S_qe[k][v]["diff_vs_en"] is not None else ""
                 for k in SETTINGS) + " |")
     md = "\n".join(L)
-    open(p("results.md"), "w", encoding="utf-8").write(md + "\n")
-    json.dump({"settings": S, "pairwise_order_agreement": consistency, "qe": qe_info,
-               "qe_sensitivity": S_qe}, open(p("results.json"), "w"), indent=2, default=str)
-    json.dump(run_manifest(), open(p("manifest.json"), "w"), indent=2)
+    with open(p("results.md"), "w", encoding="utf-8") as fh:
+        fh.write(md + "\n")
+    save_json({"settings": S, "pairwise_order_agreement": consistency, "qe": qe_info,
+               "qe_sensitivity": S_qe}, p("results.json"), indent=2, default=str)
+    save_json(run_manifest(), p("manifest.json"), indent=2)
     print(md)
 
 
@@ -1101,7 +1138,7 @@ def stage_handcheck(args):
     lowest round-trip chrF (when back-translations exist), for error analysis.
     """
     import csv
-    users = json.load(open(p("users.json"), encoding="utf-8"))
+    users = load_json(p("users.json"))
     caches, back = load_caches(), load_back()
     seg_qe = segment_qe(caches, back)
     rng = random.Random(SEED + 1)

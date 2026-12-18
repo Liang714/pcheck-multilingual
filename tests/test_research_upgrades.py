@@ -41,6 +41,14 @@ def test_label_distribution_handles_space_inside_the_token_and_two_digit_scores(
     assert pm.expected_score(dist) == pytest.approx(9.5)
 
 
+def test_label_distribution_reads_a_quoted_score():
+    """Some outputs write "score": "7"; the readout must look past the quote."""
+    texts = ['{"score":', ' "', '7', '"}']
+    tops = [[(texts[0], 0.0)], [(' "', 0.0)], [("7", lp(0.75)), ("8", lp(0.25))], [('"}', 0.0)]]
+    dist = pm.label_distribution(texts, tops, pm.SCORE_KEY_RE, pm.SCORE_LABELS)
+    assert pm.expected_score(dist) == pytest.approx(7.25)
+
+
 def test_label_distribution_missing_key_or_labels_gives_none():
     texts = ['{"reasoning": "x"}']
     assert pm.label_distribution(texts, [[(texts[0], 0.0)]], pm.SCORE_KEY_RE, pm.SCORE_LABELS) is None
