@@ -69,6 +69,17 @@ NLLB_MODEL = "facebook/nllb-200-distilled-600M"
 CHECKLIST_MODEL = "meta-llama/Llama-3.2-3B-Instruct"
 # 4-bit AWQ build of Llama-3.1-8B-Instruct: fits one 16 GB T4.
 JUDGE_MODEL = os.environ.get("PCHECK_JUDGE", "hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4")
+# The profile (GP) writer. Separate from the judge so a second judge from another model family can
+# score the SAME profiles: when one model writes the profile and also judges it, self-preference
+# bias (Panickssery et al., NeurIPS 2024) can inflate agreement. Default: the same model as before.
+GP_MODEL = os.environ.get("PCHECK_GP_MODEL", "hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4")
+# Suffix for the judge's output files and the results, so a second judge never overwrites the
+# first: PCHECK_JUDGE=Qwen/Qwen2.5-7B-Instruct-AWQ PCHECK_JUDGE_TAG=_qwen python pcheck_ml.py judge
+JUDGE_TAG = os.environ.get("PCHECK_JUDGE_TAG", "")
+# The confirmatory test, fixed before any result is seen: pairwise judge with P(chosen) averaged
+# over both orders. Its 5 language comparisons are Holm-corrected as one family; everything else
+# is exploratory and corrected over all 25 tests together.
+PRIMARY_SETTING = "pairwise_prob"
 
 MAX_MODEL_LEN = 16384
 GP_MAX_TOKENS = 1000
@@ -742,7 +753,7 @@ def stage_gp(args):
     users = load_json(p("users.json"))
     users = [u for i, u in enumerate(users) if i % args.num_shards == args.shard]
     caches = load_caches()
-    llm = make_llm(JUDGE_MODEL)
+    llm = make_llm(GP_MODEL)
     tok = llm.get_tokenizer()
     budget = MAX_MODEL_LEN - GP_MAX_TOKENS - 200
     items = []
@@ -823,23 +834,36 @@ def stage_judge(args):
     key = lambda it: f"{it['instance_id']}|{it['version']}|{it['rt']}"  # noqa: E731
     meta = lambda it: {"instance_id": it["instance_id"], "version": it["version"], "rt": it["rt"]}  # noqa: E731
     llm = make_llm(JUDGE_MODEL)
+    score_readout = (SCORE_KEY_RE, SCORE_LABELS) if digits_are_one_token(llm.get_tokenizer()) else None
+    if score_readout is None:
+        print("[judge] this tokenizer splits '10' into digits: G-Eval score readout off for this judge")
     print(f"[judge] plain: {len(plain)} calls (shard {args.shard})")
     run_chat(llm, plain, key,
              lambda it: msgs(JUDGE_SYSTEM, fill(PLAIN_JUDGE_PROMPT, GP=it["GP"], query=it["query"],
                                                 response=it[it["rt"]])),
-             JUDGE_PLAIN_MAX_TOKENS, p(f"judge_plain.shard{args.shard}.jsonl"), meta,
-             readout=(SCORE_KEY_RE, SCORE_LABELS))
+             JUDGE_PLAIN_MAX_TOKENS, p(f"judge{JUDGE_TAG}_plain.shard{args.shard}.jsonl"), meta,
+             readout=score_readout)
     print(f"[judge] checklist: {len(ck)} calls (shard {args.shard})")
     run_chat(llm, ck, key,
              lambda it: msgs(JUDGE_SYSTEM, fill(ck_tmpl, GP=it["GP"], query=it["query"],
                                                 checklist=it["ck_str"], response=it[it["rt"]])),
-             JUDGE_CK_MAX_TOKENS, p(f"judge_ck.shard{args.shard}.jsonl"), meta)
+             JUDGE_CK_MAX_TOKENS, p(f"judge{JUDGE_TAG}_ck.shard{args.shard}.jsonl"), meta)
     print(f"[judge] pairwise: {len(pw)} calls (shard {args.shard})")
     run_chat(llm, pw, key,
              lambda it: msgs(JUDGE_SYSTEM, fill(PAIR_JUDGE_PROMPT, GP=it["GP"], query=it["query"],
                                                 **pair_order(it, it["rt"]))),
-             JUDGE_PAIR_MAX_TOKENS, p(f"judge_pair.shard{args.shard}.jsonl"), meta,
+             JUDGE_PAIR_MAX_TOKENS, p(f"judge{JUDGE_TAG}_pair.shard{args.shard}.jsonl"), meta,
              readout=(CHOICE_KEY_RE, CHOICE_LABELS))
+
+
+def digits_are_one_token(tok):
+    """True if "10" is a single token, which the G-Eval readout over labels 1-10 needs.
+
+    Llama 3 groups up to three digits into one token. Qwen2.5 splits every digit, so its "10"
+    would be read as "1" and the expected score would be wrong; the readout is turned off there
+    (the argmax score and the pairwise readout still work).
+    """
+    return len(tok.encode("10", add_special_tokens=False)) == 1
 
 
 def pair_order(pr, order):
@@ -937,6 +961,14 @@ def summarize(outcomes, failed, n_expected, user_of=None):
     return rows
 
 
+def add_global_holm(S):
+    """Holm over every (setting, language) test at once: the exploratory family (25 tests)."""
+    adj = holm({(k, v): r["p_mcnemar"] for k, rows in S.items() for v, r in rows.items()})
+    for (k, v), q in adj.items():
+        S[k][v]["p_holm_all"] = q
+    return S
+
+
 def pct(x):
     return "" if x is None else f"{100 * x:.1f}"
 
@@ -984,7 +1016,8 @@ def run_manifest():
         "pcheck_repo_commit": commit,
         "python": platform.python_version(),
         "packages": {k: ver(k) for k in ("vllm", "torch", "transformers")},
-        "models": {"nllb": NLLB_MODEL, "checklist": CHECKLIST_MODEL, "judge": JUDGE_MODEL},
+        "models": {"nllb": NLLB_MODEL, "gp": GP_MODEL, "checklist": CHECKLIST_MODEL, "judge": JUDGE_MODEL,
+                   "judge_tag": JUDGE_TAG, "primary_setting": PRIMARY_SETTING},
         "config": {"n_users": N_USERS, "seed": SEED, "temperature": TEMPERATURE,
                    "max_model_len": MAX_MODEL_LEN, "logprobs_k": LOGPROBS_K, "n_boot": N_BOOT,
                    "versions": VERSIONS, "mix_cycle": MIX_CYCLE, "cs_partners": CS_PARTNERS,
@@ -996,8 +1029,8 @@ def score_all(pc_eval):
     """Outcomes for every judge setting: {setting: (outcomes, failed, extra)}."""
     ck_rows = read_jsonl(p("checklist.shard*.jsonl"))
     ck_items = {(r["instance_id"], r["version"]): parse_checklist(r["output"], pc_eval) for r in ck_rows}
-    plain_rows = read_jsonl(p("judge_plain.shard*.jsonl"))
-    pair_rows = read_jsonl(p("judge_pair.shard*.jsonl"))
+    plain_rows = read_jsonl(p(f"judge{JUDGE_TAG}_plain.shard*.jsonl"))
+    pair_rows = read_jsonl(p(f"judge{JUDGE_TAG}_pair.shard*.jsonl"))
 
     def ck_fn(r):
         items = ck_items.get((r["instance_id"], r["version"]))
@@ -1013,7 +1046,7 @@ def score_all(pc_eval):
 
     out = {"plain": pair_outcomes(plain_rows, lambda r: plain_score(r["output"], pc_eval)) + ({},),
            "plain_geval": pair_outcomes(plain_rows, lambda r: expected_score(r.get("dist"))) + ({},)}
-    ck_out, ck_fail = pair_outcomes(read_jsonl(p("judge_ck.shard*.jsonl")), ck_fn)
+    ck_out, ck_fail = pair_outcomes(read_jsonl(p(f"judge{JUDGE_TAG}_ck.shard*.jsonl")), ck_fn)
     for (_iid, v), items in ck_items.items():  # the checklist itself failed to parse
         if not items:
             ck_fail[v] += 1
@@ -1050,7 +1083,7 @@ def stage_eval(args):
     users = load_json(p("users.json"))
     user_of = {pr["instance_id"]: pr["user_id"] for pr in pairs}
     scored = score_all(pc_eval)
-    S = {name: summarize(o, f, len(pairs), user_of) for name, (o, f, _e) in scored.items()}
+    S = add_global_holm({name: summarize(o, f, len(pairs), user_of) for name, (o, f, _e) in scored.items()})
     consistency = {name: e for name, (_o, _f, e) in scored.items() if e}
 
     gp_rows = read_jsonl(p("gp.shard*.jsonl"))
@@ -1074,6 +1107,8 @@ def stage_eval(args):
         L.append(f"| {NAMES[v]} | " + " | ".join(cells) + " |")
     L += ["", "95% CIs resample users (pairs from one user share a profile). Ties count as wrong.", "",
           "## 2. Change against English on the same pairs (points), Holm-corrected McNemar p", "",
+          f"Confirmatory test, fixed before the run: **{SETTINGS[PRIMARY_SETTING]}**, Holm over its 5 "
+          "languages. Every other column is exploratory, Holm over all 25 tests.", "",
           "| History | " + " | ".join(SETTINGS.values()) + " |",
           "| --- |" + " --- |" * len(SETTINGS)]
     for v in VERSIONS[1:]:
@@ -1082,7 +1117,7 @@ def stage_eval(args):
             r = S[k][v]
             cells.append("" if r["diff_vs_en"] is None else
                          f"{pts(r['diff_vs_en'])} [{pts(r['diff_ci'][0])}, {pts(r['diff_ci'][1])}] "
-                         f"p={pval(r['p_holm'])}")
+                         f"p={pval(r['p_holm'] if k == PRIMARY_SETTING else r.get('p_holm_all'))}")
         L.append(f"| {NAMES[v]} | " + " | ".join(cells) + " |")
     L += ["", "## 3. Robustness: how often the decision changes from the English one (flip rate)", "",
           "| History | " + " | ".join(SETTINGS.values()) + " |",
@@ -1123,11 +1158,11 @@ def stage_eval(args):
                 f"{pts(S_qe[k][v]['diff_ci'][1])}]" if S_qe[k][v]["diff_vs_en"] is not None else ""
                 for k in SETTINGS) + " |")
     md = "\n".join(L)
-    with open(p("results.md"), "w", encoding="utf-8") as fh:
+    with open(p(f"results{JUDGE_TAG}.md"), "w", encoding="utf-8") as fh:
         fh.write(md + "\n")
     save_json({"settings": S, "pairwise_order_agreement": consistency, "qe": qe_info,
-               "qe_sensitivity": S_qe}, p("results.json"), indent=2, default=str)
-    save_json(run_manifest(), p("manifest.json"), indent=2)
+               "qe_sensitivity": S_qe}, p(f"results{JUDGE_TAG}.json"), indent=2, default=str)
+    save_json(run_manifest(), p(f"manifest{JUDGE_TAG}.json"), indent=2)
     print(md)
 
 

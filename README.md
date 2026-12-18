@@ -68,6 +68,9 @@ A 5-user smoke test runs first, so a setup problem shows up in about 20 minutes.
 | No significance test, and five languages tested at once. | Exact McNemar test for each paired comparison, Holm correction within each judge setting, and the decision flip rate. | McNemar 1947; Dietterich 1998; Holm 1979 |
 | Translation quality was checked only by hand on 40 rows. | Every segment is translated back to English and scored with chrF. Results are re-run on the better-translated half of users, and the worst segments go into the hand check. | chrF, Popović, WMT 2015; round-trip QE, Moon et al., EAMT 2020 |
 | Mixing languages only between conversations. | Adds a sentence-level code-switched version. | Winata et al., ACL Findings 2023 (code-switching survey) |
+| Llama-3.1-8B writes each user's profile and also judges with it, which invites self-preference bias. | Optional second judge from another family (Qwen2.5-7B-Instruct AWQ) scores the same profiles; set `RUN_SECOND_JUDGE = True` in the notebook. Its files and `results_qwen.md` never overwrite the first judge's. The G-Eval readout is switched off automatically for tokenizers that split "10" into digits. | Panickssery et al., NeurIPS 2024 (self-preference) |
+| Five judge settings × five languages are 25 tests; correcting within each setting alone is too lenient if any of them is read as a finding. | One confirmatory test is fixed in the code before the run (pairwise, P(chosen) averaged, Holm over its 5 languages). Every other column is labelled exploratory and Holm-corrected over all 25 tests. | Pre-registration practice; Holm 1979 |
+| The pipeline could not resume after a run was killed mid-write. | Cut-off JSONL lines are skipped and regenerated; caches and results are written atomically. | engineering review, Dec 2026 |
 | A result could not be traced to the exact code and libraries. | `manifest.json` records the code hash, library versions, models, settings and P-Check commit. | |
 
 ## Tests
