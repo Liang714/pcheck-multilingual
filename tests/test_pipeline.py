@@ -159,3 +159,26 @@ def test_notebook_writes_out_the_same_pipeline():
     embedded = next(c for c in cells if c.startswith("%%writefile pcheck_ml.py\n"))
     embedded = embedded.split("\n", 1)[1]
     assert embedded.rstrip() == (ROOT / "pcheck_ml.py").read_text(encoding="utf-8").rstrip()
+
+
+def test_read_jsonl_skips_a_cut_off_last_line(tmp_path, capsys):
+    """A run killed mid-append must resume, not crash every later stage."""
+    f = tmp_path / "gp.shard0.jsonl"
+    f.write_text('{"key": "a"}\n{"key": "b"}\n{"key": "c", "outp', encoding="utf-8")
+    assert [r["key"] for r in pm.read_jsonl(str(tmp_path / "gp.shard*.jsonl"))] == ["a", "b"]
+    assert "cut-off" in capsys.readouterr().out
+
+
+def test_read_jsonl_still_fails_on_corruption_in_the_middle(tmp_path):
+    f = tmp_path / "x.jsonl"
+    f.write_text('{"key": "a"}\nnot json\n{"key": "c"}\n', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        pm.read_jsonl(str(f))
+
+
+def test_save_json_is_atomic_and_leaves_no_temp_file(tmp_path):
+    path = tmp_path / "sub" / "cache.json"
+    pm.save_json({"한국어": "ok"}, str(path))
+    pm.save_json({"한국어": "again"}, str(path))
+    assert pm.load_json(str(path)) == {"한국어": "again"}
+    assert [p.name for p in path.parent.iterdir()] == ["cache.json"]
