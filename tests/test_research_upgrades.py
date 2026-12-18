@@ -342,6 +342,12 @@ def test_eval_end_to_end_on_synthetic_outputs(tmp_path, monkeypatch):
     for k in pm.SETTINGS:
         assert res["settings"][k]["en"]["n"] == len(pairs)
     assert res["qe"]["n_users"] >= 6
+    assert "Confirmatory test" in md
+    for k in pm.SETTINGS:
+        for v in pm.VERSIONS[1:]:
+            r = res["settings"][k][v]
+            # The exploratory family (25 tests) is never less strict than the per-setting family.
+            assert r["p_holm_all"] >= r["p_holm"] - 1e-12
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["config"]["versions"] == pm.VERSIONS
     assert len(manifest["pcheck_ml_sha256"]) == 64
@@ -350,3 +356,33 @@ def test_eval_end_to_end_on_synthetic_outputs(tmp_path, monkeypatch):
     rows = (tmp_path / "handcheck.csv").read_text(encoding="utf-8").splitlines()
     assert rows[0].startswith("sample,lang")
     assert any(r.startswith("lowest_chrF") for r in rows)
+
+
+
+def test_digits_are_one_token_decides_the_geval_readout():
+    class Tok:
+        def __init__(self, split):
+            self.split = split
+
+        def encode(self, text, add_special_tokens=True):
+            return list(text) if self.split else [text]
+
+    assert pm.digits_are_one_token(Tok(split=False))  # Llama 3: "10" is one token
+    assert not pm.digits_are_one_token(Tok(split=True))  # Qwen2.5: "1", "0"
+
+
+def test_global_holm_covers_every_setting_and_language():
+    S = {"a": {"ko": {"p_mcnemar": 0.01}, "zh": {"p_mcnemar": 0.04}},
+         "b": {"ko": {"p_mcnemar": 0.03}, "zh": {"p_mcnemar": None}}}
+    pm.add_global_holm(S)
+    assert S["a"]["ko"]["p_holm_all"] == pytest.approx(0.03)
+    assert S["b"]["ko"]["p_holm_all"] == pytest.approx(0.06)
+    assert S["a"]["zh"]["p_holm_all"] == pytest.approx(0.06)
+    assert "p_holm_all" not in S["b"]["zh"]
+
+
+def test_a_second_judge_writes_to_its_own_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm, "JUDGE_TAG", "_qwen")
+    monkeypatch.setattr(pm, "OUT", str(tmp_path))
+    pm.append_jsonl(pm.p(f"judge{pm.JUDGE_TAG}_plain.shard0.jsonl"), [{"key": "x"}])
+    assert (tmp_path / "judge_qwen_plain.shard0.jsonl").exists()
