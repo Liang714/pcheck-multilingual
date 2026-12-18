@@ -126,8 +126,8 @@ def test_ties_count_as_wrong_and_unparsed_pairs_are_counted():
         {"instance_id": 3, "version": "en", "rt": "reject", "s": 2},
     ]
     outcomes, failed = pm.pair_outcomes(rows, lambda r: r["s"])
-    assert outcomes[(1, "en")] == {"correct": 1, "tie": 0}
-    assert outcomes[(2, "en")] == {"correct": 0, "tie": 1}
+    assert outcomes[(1, "en")] == {"correct": 1, "tie": 0, "decision": "chosen"}
+    assert outcomes[(2, "en")] == {"correct": 0, "tie": 1, "decision": "tie"}
     assert (3, "en") not in outcomes
     assert failed["en"] == 1
 
